@@ -1,174 +1,128 @@
 import numpy as np
+import pandas as pd
+import torch
+from torch import nn
 import matplotlib.pyplot as plt
 
-# Параметры
-a, b, c, d = 0.4, 0.4, 0.08, 0.4
-n_in = 6
-n_hid = 2
-epochs = 2000
+torch.manual_seed(42)
+np.random.seed(42)
 
-# Данные
-x = np.linspace(0, 20, 200)
-y = a * np.cos(b * x) + c * np.sin(d * x)
+# функция варианта 4
+x = np.arange(0.0, 100.0 + 1e-9, 0.1, dtype=np.float32)
+y = 0.4 * np.cos(0.4 * x) + 0.08 * np.sin(0.4 * x)
 
-X = []
-Y = []
-for i in range(n_in, len(y)):
-    X.append(y[i-n_in:i])
-    Y.append(y[i])
-X = np.array(X)
-Y = np.array(Y)
+window_size = 6
+X_all = np.array([y[i-window_size:i] for i in range(window_size, len(y))], dtype=np.float32)
+target_all = np.array([y[i] for i in range(window_size, len(y))], dtype=np.float32).reshape(-1, 1)
+target_indices = np.arange(window_size, len(y))
 
-n_train = int(0.7 * len(X))
-Xtr = X[:n_train]
-Ytr = Y[:n_train]
-Xte = X[n_train:]
-Yte = Y[n_train:]
+split_index = int(len(y) * 0.8)
+train_mask = target_indices < split_index
+test_mask = target_indices >= split_index
 
-mx = Xtr.mean(axis=0)
-sx = Xtr.std(axis=0) + 1e-8
-my = Ytr.mean()
-sy = Ytr.std() + 1e-8
+X_train = torch.tensor(X_all[train_mask]).unsqueeze(-1) # (N, 6, 1)
+y_train = torch.tensor(target_all[train_mask])
+X_test = torch.tensor(X_all[test_mask]).unsqueeze(-1)   # (N, 6, 1)
+y_test = target_all[test_mask]
 
-Xtr = (Xtr - mx) / sx
-Xte = (Xte - mx) / sx
-Ytr = (Ytr - my) / sy
-Yte = (Yte - my) / sy
+# Сеть Элмана с нуля
+class ElmanNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w_in = nn.Linear(1, 2)
+        self.w_ctx = nn.Linear(2, 2, bias=False)
+        self.w_out = nn.Linear(2, 1)
+        self.sigmoid = nn.Sigmoid()
 
-def sigmoid(z):
-    return 1 / (1 + np.exp(-z))
+    def forward(self, x):
+        batch_size = x.size(0)
+        # Начальный контекст - нули
+        h_prev = torch.zeros(batch_size, 2, device=x.device)
+        h = None
+        # Разворачиваем сеть по времени (окно из 6 шагов)
+        for t in range(x.size(1)):
+            x_t = x[:, t, :]
+            h = self.sigmoid(self.w_in(x_t) + self.w_ctx(h_prev))
+            h_prev = h
+        return self.w_out(h)
 
-def train(alpha):
-    np.random.seed(1)
-    W_in = np.random.randn(1, n_hid) * 0.5
-    W_ctx = np.random.randn(n_hid, n_hid) * 0.5
-    b_h = np.zeros(n_hid)
-    W_out = np.random.randn(n_hid, 1) * 0.5
-    b_out = np.zeros(1)
-    
-    losses = []
-    
-    for ep in range(epochs):
-        h_all = np.zeros((len(Xtr), n_in, n_hid))
-        ctx = np.zeros((len(Xtr), n_hid))
-        
-        for t in range(n_in):
-            x_t = Xtr[:, t].reshape(-1, 1)
-            if t == 0:
-                c_t = ctx
-            else:
-                c_t = h_all[:, t-1, :]
-            h_t = sigmoid(x_t @ W_in + c_t @ W_ctx + b_h)
-            h_all[:, t, :] = h_t
-            
-        h_last = h_all[:, -1, :]
-        pred = (h_last @ W_out + b_out).flatten()
-        
-        loss = np.mean((pred - Ytr) ** 2)
-        losses.append(loss)
-        
-        d_out = 2 * (pred - Ytr) / len(Ytr)
-        dW_out = h_last.T @ d_out.reshape(-1, 1)
-        db_out = d_out.sum()
-        
-        dH = d_out.reshape(-1, 1) @ W_out.T
-        
-        dW_in = np.zeros_like(W_in)
-        dW_ctx = np.zeros_like(W_ctx)
-        db_h = np.zeros_like(b_h)
-        
-        for t in reversed(range(n_in)):
-            h_t = h_all[:, t, :]
-            dZ_h = dH * h_t * (1 - h_t)
-            
-            x_t = Xtr[:, t].reshape(-1, 1)
-            if t == 0:
-                c_t = ctx
-            else:
-                c_t = h_all[:, t-1, :]
-                
-            dW_in += x_t.T @ dZ_h
-            dW_ctx += c_t.T @ dZ_h
-            db_h += dZ_h.sum(axis=0)
-            
-            if t > 0:
-                dH = dZ_h @ W_ctx.T
-                
-        W_in -= alpha * dW_in
-        W_ctx -= alpha * dW_ctx
-        b_h -= alpha * db_h
-        W_out -= alpha * dW_out
-        b_out -= alpha * db_out
-        
-    return losses, (W_in, W_ctx, b_h, W_out, b_out)
+model = ElmanNet()
+criterion = nn.MSELoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
 
-def predict(X_data, weights):
-    W_in, W_ctx, b_h, W_out, b_out = weights
-    h_all = np.zeros((len(X_data), n_in, n_hid))
-    ctx = np.zeros((len(X_data), n_hid))
-    
-    for t in range(n_in):
-        x_t = X_data[:, t].reshape(-1, 1)
-        if t == 0:
-            c_t = ctx
-        else:
-            c_t = h_all[:, t-1, :]
-        h_t = sigmoid(x_t @ W_in + c_t @ W_ctx + b_h)
-        h_all[:, t, :] = h_t
-        
-    h_last = h_all[:, -1, :]
-    return (h_last @ W_out + b_out).flatten()
+epochs = 3000
+loss_history = []
 
-alphas = [0.001, 0.005, 0.01, 0.05, 0.1]
-best_alpha = 0
-best_err = 999
-best_w = None
-best_l = None
+for epoch in range(epochs):
+    model.train()
+    optimizer.zero_grad()
+    output = model(X_train)
+    loss = criterion(output, y_train)
+    loss.backward()
+    optimizer.step()
+    loss_history.append(loss.item())
 
-for al in alphas:
-    l, w = train(al)
-    p = predict(Xte, w)
-    err = np.mean((p - Yte) ** 2)
-    print("alpha =", al, " | test err =", round(err, 6))
-    if err < best_err:
-        best_err = err
-        best_alpha = al
-        best_w = w
-        best_l = l
+model.eval()
+with torch.no_grad():
+    train_pred = model(X_train).numpy().flatten()
+    test_pred = model(X_test).numpy().flatten()
 
-print("best alpha =", best_alpha)
+train_actual = y_train.numpy().flatten()
+test_actual = y_test.flatten()
 
-ptr = predict(Xtr, best_w) * sy + my
-pte = predict(Xte, best_w) * sy + my
-Ytr0 = Ytr * sy + my
-Yte0 = Yte * sy + my
+# таблицы
+train_table = pd.DataFrame({
+    "Эталонное значение": train_actual,
+    "Полученное значение": train_pred,
+    "Отклонение": train_actual - train_pred
+})
+test_table = pd.DataFrame({
+    "Эталонное значение": test_actual,
+    "Полученное значение": test_pred,
+    "Отклонение": test_actual - test_pred
+})
 
-# Красивый вывод таблиц
-print("\nОбучение:")
-print(f"{'i':>4} | {'эталон':>10} | {'прогноз':>10} | {'отклонение':>12}")
-print("-" * 45)
-for i in range(len(Ytr0)):
-    print(f"{i:>4} | {Ytr0[i]:>10.4f} | {ptr[i]:>10.4f} | {ptr[i] - Ytr0[i]:>12.4f}")
+train_table.to_csv("training_results_elman.csv", index=False, encoding="utf-8-sig")
+test_table.to_csv("forecast_results_elman.csv", index=False, encoding="utf-8-sig")
 
-print("\nТест:")
-print(f"{'i':>4} | {'эталон':>10} | {'прогноз':>10} | {'отклонение':>12}")
-print("-" * 45)
-for i in range(len(Yte0)):
-    print(f"{i:>4} | {Yte0[i]:>10.4f} | {pte[i]:>10.4f} | {pte[i] - Yte0[i]:>12.4f}")
-
-plt.figure()
-plt.plot(x, y, 'k-', label='функция')
-plt.plot(x[n_in:n_in+len(ptr)], ptr, 'b.', label='train')
-plt.plot(x[n_in+len(ptr):n_in+len(ptr)+len(pte)], pte, 'r.', label='test')
+# график обучения
+train_x = x[target_indices[train_mask]]
+plt.figure(figsize=(11, 5))
+plt.plot(train_x, train_actual, label="Эталонная функция")
+plt.plot(train_x, train_pred, label="Значения РНС (Элмана)")
+plt.title("Прогнозируемая функция на участке обучения")
+plt.xlabel("x")
+plt.ylabel("y")
+plt.grid(True)
 plt.legend()
-plt.grid()
-plt.title('прогноз')
+plt.tight_layout()
+plt.savefig("training_plot_elman.png", dpi=160)
 plt.show()
 
-plt.figure()
-plt.plot(best_l)
-plt.title('ошибка по итерациям')
-plt.xlabel('эпоха')
-plt.ylabel('MSE')
-plt.grid()
+# график ошибки
+plt.figure(figsize=(11, 5))
+plt.plot(range(1, epochs + 1), loss_history)
+plt.title("Изменение ошибки в зависимости от итерации")
+plt.xlabel("Итерация (эпоха)")
+plt.ylabel("Среднеквадратичная ошибка (MSE)")
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("loss_plot_elman.png", dpi=160)
 plt.show()
+
+# график тестового прогнозирования
+test_x = x[target_indices[test_mask]]
+plt.figure(figsize=(11, 5))
+plt.plot(test_x, test_actual, label="Эталонные значения")
+plt.plot(test_x, test_pred, label="Прогноз РНС")
+plt.title("Результаты прогнозирования на тестовом участке")
+plt.xlabel("x")
+plt.ylabel("y")
+plt.grid(True)
+plt.legend()
+plt.tight_layout()
+plt.savefig("forecast_plot_elman.png", dpi=160)
+plt.show()
+
+print("MSE на обучении (Элман):", np.mean((train_actual - train_pred) ** 2))
+print("MSE на тестировании (Элман):", np.mean((test_actual - test_pred) ** 2))
